@@ -97,11 +97,25 @@ num_nodes = node_positions.shape[0]
 x = node_positions.squeeze(-1).cpu().numpy()
 print("num_nodes:", num_nodes)
 
-# Boundary groups: 1 at x=0 (Dirichlet), 2 at x=1 (Robin)
+# Boundary groups: ONLY the Dirichlet end (x=0) is lifted. The Robin end (x=1)
+# is a *natural* boundary with no appended POU, so it is NOT marked here --
+# interior POUs extend to x=1 and u(1) is free. The Robin node is passed to the
+# solver directly via robin_node_indices.
 boundary_group_ids = torch.zeros(num_nodes, dtype=torch.int32)
 boundary_group_ids[0] = 1
-boundary_group_ids[-1] = 2
 boundary_groups = process_boundary_groups(boundary_group_ids)
+
+# Robin node = last fine-mesh node (x=1).
+robin_node_indices = (-1,)
+
+# IMPORTANT: the mask handed to W_model determines which fine nodes are
+# *excluded* from the interior softmax partition. For a natural Robin end the
+# Robin node must remain in the partition (so interior POUs have support there
+# and u(1) is free). Therefore mask ONLY the Dirichlet node(s), NOT the full
+# mesh boundary. Using mesh_dict["node_is_boundary"] here would zero every
+# interior POU at x=1 and force u(1) = 0.
+dirichlet_mask = torch.zeros(num_nodes, dtype=torch.bool)
+dirichlet_mask[0] = True
 
 left_value, reference_value = 1.0, 0.0
 
@@ -121,8 +135,11 @@ def analytic_solution(xv, eps, biot):
 
 # Parameter grid: mu = (eps, Bi). Bi sampled logarithmically, kept >= 1 so the
 # solution stays O(1) (see the reference notebook's range discussion).
-training_epsilons = torch.linspace(0.05, 0.95, 10)
-training_log10_biots = torch.linspace(0.0, 1.0, 11)
+# training_epsilons = torch.linspace(0.05, 0.95, 11)
+training_epsilons = torch.linspace(0.05, 0.95, 7)
+# training_epsilons = torch.linspace(0.85, 0.95, 3)
+training_log10_biots = torch.linspace(0.0, 1.0, 7)
+# training_log10_biots = torch.linspace(0.1, 0.3, 3)
 training_biots = 10.0**training_log10_biots
 
 validation_epsilons = 0.5 * (training_epsilons[:-1] + training_epsilons[1:])
@@ -197,14 +214,14 @@ plot_family(train_params, train_solns, "Training solutions over (eps, Bi)", "01_
 
 # %%
 num_interior_pous = 3
-initial_dropout = 0.01
+initial_dropout = 0.05
 
 W_model = W_NN_transformer(
     num_interior_pous,
     num_nodes,
     2,  # num_input_params: (eps, Bi)
     node_positions,
-    boundary_mask=boundary_mask,
+    boundary_mask=dirichlet_mask,
     boundary_groups=boundary_groups,
     num_blocks=2,
     hidden_layer_width=128,
@@ -229,7 +246,6 @@ flux_model = PairwiseFlux_transformer(
 
 print("actual_Npou:", W_model.actual_Npou)
 
-# %%
 solver = RobinNonlinearSolver(
     M,
     K,
@@ -237,17 +253,20 @@ solver = RobinNonlinearSolver(
     num_fields=1,
     G=G,
     flux_model=flux_model,
-    num_iters=30,
-    tol=1e-8,
+    num_iters=30, # 30,
+    tol=1e-8, # 1e-12,
     phi_evaluated_sparse=phi_evaluated_sparse,
     grad_phi_evaluated_sparse=grad_phi_evaluated_sparse,
     device=device,
-    # Robin configuration: group 1 is Dirichlet (x=0), group 2 is Robin (x=1).
+    # Robin configuration: group 1 is Dirichlet (x=0); the Robin end (x=1) is
+    # a natural boundary supplied by node index (no lifted boundary group).
     dirichlet_groups=(1,),
-    robin_groups=(2,),
+    robin_node_indices=robin_node_indices,
     robin_param_index=1,  # Bi is column 1 of the parameter row
     robin_reference_value=reference_value,
 )
+# solver.lm_damping = 0.0 # 1e-1 # 1e-2
+# solver.loss_tol = 1e-6
 
 # %% [markdown]
 # ### Operator / mask inspection
@@ -258,8 +277,10 @@ with torch.no_grad():
     W0 = solver.W_model(mu0)[0].to(device)
     print("W shape:", tuple(W0.shape))
     print("delta0 shape:", tuple(solver.delta0.shape))
-    print("Dirichlet rows:", solver.psi_boundary_keys.tolist())
-    print("Robin rows:    ", solver.robin_keys.tolist())
+    print("Dirichlet rows:    ", solver.dirichlet_keys.tolist())
+    print("Robin node indices:", solver.robin_node_indices.tolist())
+    print("POU traces at Robin node psi_i(1):",
+          W0[:, solver.robin_node_indices].squeeze(-1).tolist())
     print("POU partition error (max |sum_i psi_i - 1|):",
           float((W0.sum(dim=0) - 1.0).abs().max()))
 
@@ -271,12 +292,12 @@ with torch.no_grad():
 # %%
 optimizer = SOAP(
     list(W_model.parameters()) + list(flux_model.parameters()),
-    lr=1e-3,
+    lr=1e-3, # 3e-4, # 1e-3,
     weight_decay=0.0,
     precondition_frequency=1,
 )
 
-n_epochs = 300
+n_epochs = 1000 # 1500
 
 trainer = SupervisedTrainer(
     solver,
@@ -289,18 +310,75 @@ trainer = SupervisedTrainer(
 
 # %%
 
-trainer.start_using_init_epoch = 600  # random initialization for the first 100 epochs; then start using the trainer's "median lookback" initialization
-trainer.train(400)
+trainer.start_using_init_epoch = -1 # 500 # 100  # random initialization for the first 100 epochs; then start using the trainer's "median lookback" initialization
 
-# for epoch in range(n_epochs):
-#     new_rate = initial_dropout * (1.0 - epoch / max(n_epochs - 1, 1))
-#     W_model.update_dropout_rate(new_rate)
-#     trainer.train(1)
 
-# trainer.train(100)
+def print_health(epoch):
+    """Log POU-collapse / Jacobian-health diagnostics on the training set."""
+    with torch.no_grad():
+        W = solver.W_model(train_params.to(device))
+        # Jacobian at the converged forward solve, so we can report its
+        # conditioning alongside the POU-collapse diagnostics. This is where
+        # ballooning Newton iteration counts should show up (min_sigma_J -> 0
+        # and/or cond_J blowing up).
+        J, _, H_error, psi_hat = solver.jacobian_at_solution(
+            train_params.to(device)
+        )
+    h = solver.health(W, J=J)
+    # Reconstructed natural boundary value u(1) = sum_i u_hat_i psi_i(1),
+    # distributed across all POUs (no orphan Robin DOF). Report its range.
+    traces = W[:, :, solver.robin_node_indices]  # (batch, Npou, n_robin)
+    coeffs = psi_hat.reshape(psi_hat.shape[0], solver.num_fields, -1)
+    u_robin = torch.einsum("bfi,bir->bfr", coeffs, traces).reshape(
+        psi_hat.shape[0], -1
+    )
+    print(
+        f"[health] epoch {epoch:4d}  "
+        f"min_pou_max_mass_frac={h['min_pou_max_mass_frac']:.3e}  "
+        f"min_eff_active_pous={h['min_eff_active_pous']:.3f}  "
+        f"max_pou_overlap={h['max_pou_overlap']:.3e}  "
+        f"min_sigma_J={h['min_sigma_J']:.3e}  "
+        f"cond_J={h['cond_J']:.3e}  "
+        f"max_H_error={float(H_error.max()):.3e}  "
+        f"u_robin[min,max]=[{float(u_robin.min()):.3e}, {float(u_robin.max()):.3e}]"
+    )
+
+
+health_every = 5
+for epoch in range(n_epochs):
+    trainer.train(1)
+    if epoch % health_every == 0 or epoch == n_epochs - 1:
+        print_health(epoch)
+    if epoch == 300:
+        W_model.update_dropout_rate(0.0)
 
 W_model.update_dropout_rate(0.0)
 solver.eval()
+
+# %% [markdown]
+# ### Robin boundary diagnostic
+#
+# Compare the reconstructed natural boundary value `u(1) = sum_i u_hat_i psi_i(1)`
+# against the analytic `u(1)`. If the Robin law is satisfied, the discrete
+# outgoing flux should match `F(1) = Bi (u(1) - u_R)`.
+
+# %%
+with torch.no_grad():
+    u_robin_diag = solver.robin_boundary_value(train_params.to(device))
+u_robin_diag = u_robin_diag.squeeze(-1).cpu().numpy()
+print("\n[Robin boundary diagnostic]  columns: eps, Bi, u(1)_model, "
+      "u(1)_true, Bi*(u(1)_model-u_R), F(1)_true")
+for k, (e, b) in enumerate(train_params):
+    e, b = float(e), float(b)
+    u1_true = float(analytic_solution(1.0, e, b))
+    F1_true = flux_constant(e, b)
+    u1_model = float(u_robin_diag[k])
+    robin_flux_model = b * (u1_model - reference_value)
+    print(
+        f"  eps={e:.3g}  Bi={b:.3g}  "
+        f"u(1)_model={u1_model:+.4e}  u(1)_true={u1_true:+.4e}  "
+        f"Bi*(u-u_R)={robin_flux_model:+.4e}  F(1)_true={F1_true:+.4e}"
+    )
 
 # %% [markdown]
 # ### Loss history
@@ -366,7 +444,7 @@ plot_fit(val_params, val_sweep, val_solns, "Validation fit", "04_validation_fit.
 # Animation of the coarse 0-forms as $\mathrm{Bi}$ sweeps, with $\varepsilon$ held fixed.
 
 # %%
-eps_fixed = 0.25
+eps_fixed = 0.5
 biot_anim = 10.0 ** torch.linspace(0.0, 1.0, 40)
 W_stack = []
 with torch.no_grad():

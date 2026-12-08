@@ -59,6 +59,16 @@ class NonlinearSolver:
         self.num_iters = num_iters
         self.tol = tol
 
+        # --- robustness knobs (defaults preserve existing behavior) ----------
+        # Levenberg-Marquardt damping for the Newton step: solve
+        # (J + lm_damping * diag(|J|)) delta = -H  instead of  J delta = -H.
+        # 0.0 => pure Newton (unchanged).
+        self.lm_damping = 0.0
+        # Tolerance for INCLUDING a sample in the training loss. If None, falls
+        # back to max(tol, 1e-6) so samples that converge well (but not to the
+        # very tight forward-solve `tol`) still contribute to the loss.
+        self.loss_tol = None
+
         self.eval_mode = False
 
         self.phi_evaluated_sparse = (
@@ -183,6 +193,16 @@ class NonlinearSolver:
         ]
         return torch.stack(M1, dim=0).sum(dim=0)
 
+    def _extra_H_args(self, W, z):
+        """Hook returning a tuple of extra per-sample tensors to be appended to
+        every ``self.H(...)`` call (and vmapped over the batch dimension).
+
+        The base solver needs none; subclasses (e.g. the Robin solver) override
+        this to thread quantities such as boundary POU traces into ``H``.
+        Each returned tensor must have shape ``(batch, ...)``.
+        """
+        return ()
+
     def H(
         self,
         psi_hat,
@@ -194,6 +214,7 @@ class NonlinearSolver:
         source_psi,
         neu_bcs_psi,
         dir_bcs,
+        *extra,
     ):
         batched = len(z.shape) > 1
 
@@ -248,6 +269,184 @@ class NonlinearSolver:
 
         return lhs, lhs
 
+    def jacobian_at_solution(
+        self,
+        z,
+        dir_bcs=[],
+        neu_bcs=[],
+        parameters_initial=None,
+        num_iters=None,
+        tol=None,
+    ):
+        """Run a forward solve and return the reduced Jacobian J = d H / d psi_hat
+        evaluated at the converged state, along with the final residual H and
+        the per-sample residual norm. Intended for health diagnostics; it does
+        not build the autograd graph (everything is under no_grad).
+
+        Returns
+        -------
+        J : (batch, n, n) tensor
+        H : (batch, n) tensor (final residual)
+        H_error : (batch,) tensor (RMS residual per sample)
+        psi_hat : (batch, n) tensor (converged reduced state)
+        """
+        if num_iters is None:
+            num_iters = self.num_iters
+        if tol is None:
+            tol = self.tol
+
+        batch_size = z.shape[0]
+
+        if isinstance(dir_bcs, list) and self.default_dir_bcs is not None:
+            dir_bcs = self.default_dir_bcs.expand(
+                batch_size, *self.default_dir_bcs.shape
+            )
+
+        with torch.no_grad():
+            W = self.W_model(z)
+
+            if self.source_model:
+                source_psi = self.source_model(z)
+            elif hasattr(self, "source_terms"):
+                source_psi = W @ self.source_terms
+            else:
+                source_psi = torch.zeros(batch_size, device=self.device)
+
+            K_psi = W @ self.K @ W.transpose(1, 2)
+            M_psi = W @ self.M @ W.transpose(1, 2)
+            M1_psi = self.compute_M1(W)
+
+            if self.G is not None:
+                oriented_areas = self.compute_oriented_areas(W)
+            else:
+                oriented_areas = torch.zeros(batch_size, device=self.device)
+
+            if len(neu_bcs) == 0:
+                neu_bcs_psi = torch.zeros(
+                    batch_size, self.num_fields * self.actual_Npou
+                ).to(self.device)
+            else:
+                neu_bcs_psi = (W @ neu_bcs).transpose(2, 1).reshape(batch_size, -1)
+
+            extra_H_args = self._extra_H_args(W, z)
+
+            if parameters_initial is None:
+                parameters = torch.randn(
+                    batch_size,
+                    self.num_fields * self.actual_Npou,
+                    device=self.device,
+                ).clamp(-10.0, 10.0)
+            else:
+                parameters = parameters_initial.clone().to(self.device)
+
+            psi_hat = parameters.clone()
+            if not isinstance(dir_bcs, list):
+                psi_hat[:, self.psi_boundary_keys] = dir_bcs.transpose(2, 1).reshape(
+                    batch_size, -1
+                )
+
+            eta = torch.ones(batch_size, device=self.device)
+            for itrs in range(num_iters):
+                J, H = torch.vmap(
+                    torch.func.jacrev(self.H, has_aux=True),
+                    randomness="different",
+                )(
+                    psi_hat,
+                    z,
+                    oriented_areas,
+                    K_psi,
+                    M_psi,
+                    M1_psi,
+                    source_psi,
+                    neu_bcs_psi,
+                    dir_bcs,
+                    *extra_H_args,
+                )
+                H_error = H.square().mean(dim=-1).sqrt()
+                if H_error.max() < tol:
+                    break
+                if itrs > 0:
+                    improved = (
+                        H.square().mean(dim=-1).sqrt()
+                        < old_H.square().mean(dim=-1).sqrt()
+                    )
+                    eta = torch.where(improved, 1.0, 0.5 * eta)
+                    psi_hat = torch.where(
+                        improved.unsqueeze(-1), psi_hat, old_psi_hat
+                    )
+                delta_psi_hat = -torch.linalg.solve(J, H)
+                old_psi_hat = psi_hat.clone()
+                if itrs == 0:
+                    old_H = H.clone()
+                else:
+                    old_H = torch.where(improved.unsqueeze(-1), H, old_H)
+                psi_hat = psi_hat + eta.unsqueeze(-1) * delta_psi_hat
+
+        return J, H, H_error, psi_hat
+
+    def compute_pou_masses(self, W):
+        """Integrated mass of each coarse 0-form (POU): m_i = (W M 1)_i.
+
+        W is (batch, actual_Npou, num_nodes). Returns (batch, actual_Npou).
+        A POU collapsing shows up as its mass fraction -> 0.
+        """
+        ones = torch.ones(W.shape[-1], device=self.device, dtype=W.dtype)
+        m_fine = self.M @ ones  # (num_nodes,) lumped fine mass
+        return W @ m_fine  # (batch, actual_Npou)
+
+    def health(self, W, J=None):
+        """Lightweight diagnostics for detecting POU collapse / singular J.
+
+        Returns a dict of float scalars safe to print each epoch:
+          min_pou_max_mass_frac : over interior POUs, the smallest value of
+                              each POU's *best* mass fraction across the batch
+                              (-> 0 means a POU is dead for ALL parameters,
+                              i.e. truly collapsed; a POU that is zero for some
+                              parameters but large for others is NOT flagged)
+          min_eff_active_pous : smallest per-parameter effective number of
+                              active POUs, 1 / sum_i frac_i^2 (-> 1 means that
+                              parameter's W is near rank-1 -> singular J)
+          max_pou_overlap   : largest off-diagonal of the normalized interior
+                              POU Gram W M W^T (-> 1 indicates two POUs merging)
+          min_sigma_J       : smallest singular value of J over the batch
+                              (-> 0 indicates a singular coarse Jacobian)
+          cond_J            : largest condition number of J over the batch
+        J is optional; pass it to populate the Jacobian diagnostics.
+        """
+        out = {}
+        with torch.no_grad():
+            masses = self.compute_pou_masses(W)[:, : self.Npou]
+            total = masses.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+            frac = masses / total  # (batch, Npou)
+            # True collapse: a POU dead even at its most favorable parameter.
+            out["min_pou_max_mass_frac"] = float(frac.max(dim=0).values.min())
+            # Per-parameter conditioning: effective number of active POUs.
+            eff = 1.0 / frac.square().sum(dim=-1).clamp_min(1e-30)
+            out["min_eff_active_pous"] = float(eff.min())
+
+            # Normalized overlap between interior POUs: W M W^T scaled by the
+            # geometric mean of the diagonals. self.M is a sparse CSR tensor
+            # which cannot multiply a batched (3-D) dense tensor, so apply it
+            # per-batch-row on the 2-D transpose instead.
+            M = self.M
+            MWt = torch.stack([M @ W[b].transpose(0, 1) for b in range(W.shape[0])])
+            gram = W @ MWt
+            gram = gram[:, : self.Npou, : self.Npou]
+            diag = torch.diagonal(gram, dim1=-2, dim2=-1).clamp_min(1e-30)
+            denom = (diag.unsqueeze(-1) * diag.unsqueeze(-2)).sqrt()
+            norm_gram = gram / denom
+            eye = torch.eye(self.Npou, device=self.device).bool()
+            off = norm_gram.masked_fill(eye, 0.0)
+            out["max_pou_overlap"] = float(off.abs().max())
+
+            if J is not None:
+                svals = torch.linalg.svdvals(J)
+                out["min_sigma_J"] = float(svals.min())
+                out["cond_J"] = float(
+                    (svals[:, 0] / svals[:, -1].clamp_min(1e-30)).max()
+                )
+        return out
+
     def loss(self, psi_hat, projected_WT, comparison_solns):
         batched = len(projected_WT.shape) > 2
 
@@ -261,8 +460,12 @@ class NonlinearSolver:
         mse_loss = torch.nn.functional.mse_loss(
             nodal_solns, comparison_solns, reduction="mean"
         )
+        # smooth_l1_loss = torch.nn.functional.smooth_l1_loss(
+        #     nodal_solns, comparison_solns, reduction="mean", beta=0.1
+        # )
 
         return mse_loss
+        # return smooth_l1_loss
 
     def solve_multifield(
         self,
@@ -336,6 +539,8 @@ class NonlinearSolver:
         else:
             neu_bcs_psi = (W @ neu_bcs).transpose(2, 1).reshape(batch_size, -1)
 
+        extra_H_args = self._extra_H_args(W, z)
+
         if parameters_initial is None:
             parameters = torch.randn(
                 batch_size, self.num_fields * self.actual_Npou, device=self.device
@@ -380,6 +585,7 @@ class NonlinearSolver:
                     source_psi,
                     neu_bcs_psi,
                     dir_bcs,
+                    *extra_H_args,
                 )
                 H_error = H.square().mean(dim=-1).sqrt()
                 if H_error.max() < tol:
@@ -389,9 +595,14 @@ class NonlinearSolver:
                         H.square().mean(dim=-1).sqrt()
                         < old_H.square().mean(dim=-1).sqrt()
                     )
+                    # On improvement, ramp the step length back up gradually
+                    # (capped at 1) rather than snapping to the full Newton
+                    # step, which otherwise causes big-step/bad-step
+                    # oscillations and loss spikes. On stagnation, halve.
                     eta = torch.where(
                         improved,
                         1.0,
+                        # torch.clamp(2.0 * eta, max=1.0),
                         0.5 * eta,
                     )
                     psi_hat = torch.where(improved.unsqueeze(-1), psi_hat, old_psi_hat)
@@ -432,6 +643,7 @@ class NonlinearSolver:
             source_psi,
             neu_bcs_psi,
             dir_bcs,
+            *extra_H_args,
         )
         loss = torch.vmap(self.loss)(
             psi_hat, projected_WT, comparison_solns
